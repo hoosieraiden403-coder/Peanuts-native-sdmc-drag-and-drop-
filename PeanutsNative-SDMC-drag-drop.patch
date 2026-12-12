@@ -1,0 +1,121 @@
+--- a/android/app/src/main/java/dev/peanuts/settings/ModsSection.java
++++ b/android/app/src/main/java/dev/peanuts/settings/ModsSection.java
+@@ -2,6 +2,12 @@
+ 
+ import android.app.Activity;
+ import android.app.AlertDialog;
++import android.content.ClipData;
++import android.content.ClipDescription;
++import android.content.DragAndDropPermissions;
++import android.provider.DocumentsContract;
++import android.provider.OpenableColumns;
++import android.database.Cursor;
+ import android.net.Uri;
+ import android.os.Handler;
+ import android.os.Looper;
+@@ -56,6 +62,8 @@
+     private static ModsSection pickFor;
+     /** The import or the build with mods in progress: the game's title ID and its line; null: none */
+     private static String importTitle, buildTitle, buildText;
++    /** Temporary read grant while a mod is imported from Android drag-and-drop (released at importDone). */
++    private static DragAndDropPermissions dragPermissions;
+     private static CharSequence importText;
+     private static String buildVariant;   // the variant buildTitle is being built as: another set of the same game's code mods waits for it as another game's does
+     private static long buildSince;       // when that build started (SystemClock.elapsedRealtime) and how far it is, -1: no percent yet: Play's question says when it is ready (waitText)
+@@ -112,6 +120,26 @@
+         home = pack == null ? null : ModRuntime.home(a, titleId, game, p.getParentFile());
+         body = new LinearLayout(a);
+         body.setOrientation(LinearLayout.VERTICAL);
++        body.setOnDragListener((target, event) -> {
++            switch (event.getAction()) {
++                case View.DRAG_STARTED:
++                    ClipDescription description = event.getClipDescription();
++                    return description != null; // File managers use different MIME types for folders and archives.
++                case View.DRAG_ENTERED:
++                    target.setAlpha(0.72f);
++                    return true;
++                case View.DRAG_EXITED:
++                case View.DROP:
++                    target.setAlpha(1f);
++                    if (event.getAction() == View.DROP) dropMod(event);
++                    return true;
++                case View.DRAG_ENDED:
++                    target.setAlpha(1f);
++                    return true;
++                default:
++                    return true;
++            }
++        });
+     }
+ 
+     /**
+@@ -335,6 +363,7 @@
+         }
+         if (importTitle == null && SWEPT.add("the app's cache")) ModImportUi.sweepStaging(a);
+         if (mods.isEmpty() && !importing) body.addView(icon(ui.setting("🧩", "No mods installed", "Files, cheats and code mods from this device", null), "mods"), SectionUi.lp(0, 0));
++        if (ownInstall) body.addView(ui.setting("⬇️", "Drop a mod folder or ZIP here", "Drag from Android Files. A folder must contain romfs or exefs, or use an Atmosphère mod layout.", null), SectionUi.lp(0, 4));
+         boolean built = false;   // the code mods that are on have their build (the chip of a code mod says so)
+         if (ModStore.needsBuild(mods)) { try { Variant v = variant(mods); built = v.stopTitle == null && v.problem == null; } catch (RuntimeException e) { built = false; } }
+         for (ModStore.Mod m : mods) {
+@@ -565,6 +594,53 @@
+ 
+     // ---- Install mod…: the pickers' results come back through MainActivity.onActivityResult → dev.peanuts.ui.LibrarySettings.result ----
+ 
++    // ---- Android drag-and-drop: a folder tree or ZIP dropped from Files is installed by the same importer as Install mod… ----
++
++    private void dropMod(android.view.DragEvent event) {
++        if (!ownInstall || home == null || importTitle != null || deleteTitle != null) {
++            Toast.makeText(a, "Mods are busy or this game is not built yet.", Toast.LENGTH_LONG).show();
++            return;
++        }
++        ClipData data = event.getClipData();
++        if (data == null || data.getItemCount() == 0) return;
++        Uri uri = data.getItemAt(0).getUri();
++        if (uri == null) {
++            CharSequence text = data.getItemAt(0).coerceToText(a);
++            if (text != null) try { uri = Uri.parse(text.toString()); } catch (RuntimeException ignored) {}
++        }
++        if (uri == null) { Toast.makeText(a, "Drop a mod folder or ZIP from Android Files.", Toast.LENGTH_LONG).show(); return; }
++        try { dragPermissions = a.requestDragAndDropPermissions(event); }
++        catch (RuntimeException ignored) { dragPermissions = null; }
++        if (DocumentsContract.isTreeUri(uri)) {
++            pickFor = this;
++            pickedFolder(a, uri);
++            return;
++        }
++        String name = displayName(uri);
++        String mime = null;
++        try { mime = a.getContentResolver().getType(uri); } catch (RuntimeException ignored) {}
++        if ((name != null && name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip"))
++                || "application/zip".equalsIgnoreCase(mime) || "application/x-zip-compressed".equalsIgnoreCase(mime)) {
++            pickFor = this;
++            pickedZip(a, uri, name);
++            return;
++        }
++        releaseDragPermissions();
++        Toast.makeText(a, "Drop a folder selected as a folder, or a .zip mod file.", Toast.LENGTH_LONG).show();
++    }
++
++    private String displayName(Uri uri) {
++        try (Cursor c = a.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
++            return c != null && c.moveToFirst() ? c.getString(0) : null;
++        } catch (RuntimeException e) { return null; }
++    }
++
++    private static void releaseDragPermissions() {
++        DragAndDropPermissions p = dragPermissions;
++        dragPermissions = null;
++        if (p != null) try { p.release(); } catch (RuntimeException ignored) {}
++    }
++
+     private void install() {
+         pickFor = this;
+         ModImportUi.pick(a, titleId, () -> ModImportUi.pickFolder(a, LibrarySettings.REQ_MOD_FOLDER), () -> ModImportUi.pickZip(a, LibrarySettings.REQ_MOD_ZIP));
+@@ -645,6 +721,7 @@
+     /** The end of an import: its sentence (installed, or why not: a dialog, since a refusal such as a mod for another game is longer than a toast holds).
+      *  s: the section the install was started in. The mod is on (ModImporter), and a code mod's build starts here by itself, whatever page shows by now */
+     private static void importDone(Activity a, ModsSection s, boolean ok, String message) {
++        releaseDragPermissions();
+         importTitle = null; importText = null;
+         if (ok) dev.peanuts.ui.Feel.accepted(a); else dev.peanuts.ui.Feel.refused(a);   // installed, or refused (a mod for another game)
+         // after OK, the shaders the mod's files bring are translated (dev.peanuts.build.ModShadersUi; a start catches up on any it did not finish)
